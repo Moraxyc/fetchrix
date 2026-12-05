@@ -19,6 +19,7 @@ use crate::{
 /// The prepared tree and the declared artifacts read from it.
 pub struct Prepared {
     _work: TempDir,
+    /// The prepared tree, or file for a single-file source.
     pub path: PathBuf,
     /// Artifact contents keyed by name.
     pub artifacts: Vec<(String, Vec<u8>)>,
@@ -35,8 +36,8 @@ pub struct Preparer<'a> {
 }
 
 impl Preparer<'_> {
-    /// Copies `src`, runs the steps of `prepare` in the copy, and reads its
-    /// artifacts.
+    /// Copies `src`, a tree or a single file, runs the steps of `prepare` on
+    /// the copy, and reads its artifacts.
     ///
     /// # Errors
     ///
@@ -46,26 +47,21 @@ impl Preparer<'_> {
     ///
     /// Never; copying the tree does not panic.
     pub async fn prepare(&self, prepare: &Prepare, src: &Path) -> Result<Prepared> {
-        if !src.is_dir() {
-            return Err(DeriveError::Unsupported(
-                "`prepare` on a single-file source",
-            ));
-        }
         let work = tempfile::tempdir().map_err(io("cannot create a temporary directory"))?;
-        let path = work.path().join("source");
+        let tree = work.path().join("source");
         let git_dir = work.path().join("git");
         let home = work.path().join("home");
-        {
-            let (src, path) = (src.to_owned(), path.clone());
-            tokio::task::spawn_blocking(move || copy_tree(&src, &path))
+        let path = {
+            let (src, tree) = (src.to_owned(), tree.clone());
+            tokio::task::spawn_blocking(move || copy_source(&src, &tree))
                 .await
                 .expect("copying does not panic")
-                .map_err(io("cannot copy the source"))?;
-        }
+                .map_err(io("cannot copy the source"))?
+        };
         std::fs::create_dir(&home).map_err(io("cannot create a temporary directory"))?;
         let git = Git {
             dir: &git_dir,
-            tree: &path,
+            tree: &tree,
         };
         let wants_patch = prepare
             .artifacts
@@ -91,7 +87,7 @@ impl Preparer<'_> {
         for step in &prepare.steps {
             let cwd = step
                 .sub_dir()
-                .map_or_else(|| path.clone(), |d| path.join(d));
+                .map_or_else(|| tree.clone(), |d| tree.join(d));
             let mut command = self.command(step, &cwd);
             command
                 .current_dir(&cwd)
@@ -110,28 +106,7 @@ impl Preparer<'_> {
             git.snapshot().await?;
         }
         for (name, artifact) in &prepare.artifacts {
-            let read = |file: &str| {
-                let (full, context) = (
-                    path.join(file),
-                    format!("cannot read artifact `{name}` from {file}"),
-                );
-                async move {
-                    tokio::fs::read(full)
-                        .await
-                        .map_err(|source| DeriveError::Io { context, source })
-                }
-            };
-            let content = match artifact {
-                Artifact::File { path: file } => read(file).await?,
-                Artifact::Patch { paths } => git.diff(paths).await?,
-                Artifact::Json {
-                    path: file,
-                    format,
-                    fields,
-                } => to_json(&read(file).await?, *format, fields).map_err(|e| {
-                    DeriveError::Prepare(format!("artifact `{name}` from {file}: {e}"))
-                })?,
-            };
+            let content = read_artifact(name, artifact, &path, &git).await?;
             tokio::fs::write(artifact_dir.join(name), &content)
                 .await
                 .map_err(io("cannot write an artifact"))?;
@@ -211,6 +186,36 @@ impl Preparer<'_> {
                 command
             }
         }
+    }
+}
+
+/// Reads `artifact` from the prepared `path`, a tree or a single file.
+async fn read_artifact(
+    name: &str,
+    artifact: &Artifact,
+    path: &Path,
+    git: &Git<'_>,
+) -> Result<Vec<u8>> {
+    let (file, format, fields) = match artifact {
+        Artifact::Patch { paths } => return git.diff(paths).await,
+        Artifact::File { path: file } => (file.as_deref(), None, &[][..]),
+        Artifact::Json {
+            path: file,
+            format,
+            fields,
+        } => (file.as_deref(), Some(*format), fields.as_slice()),
+    };
+    let from = file.unwrap_or("the source");
+    let content = tokio::fs::read(file.map_or_else(|| path.to_owned(), |f| path.join(f)))
+        .await
+        .map_err(|source| DeriveError::Io {
+            context: format!("cannot read artifact `{name}` from {from}"),
+            source,
+        })?;
+    match format {
+        None => Ok(content),
+        Some(format) => to_json(&content, format, fields)
+            .map_err(|e| DeriveError::Prepare(format!("artifact `{name}` from {from}: {e}"))),
     }
 }
 
@@ -340,6 +345,18 @@ fn io(context: &'static str) -> impl FnOnce(std::io::Error) -> DeriveError {
     }
 }
 
+/// Copies a tree to `tree`, or a file into it, and returns the copy.
+fn copy_source(src: &Path, tree: &Path) -> std::io::Result<PathBuf> {
+    if src.is_dir() {
+        copy_tree(src, tree)?;
+        return Ok(tree.to_owned());
+    }
+    std::fs::create_dir(tree)?;
+    let file = tree.join("file");
+    copy_file(src, &file)?;
+    Ok(file)
+}
+
 /// Copies `from` to `to`, keeping symlinks and the executable bit and making
 /// everything writable by the owner.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -353,12 +370,16 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         } else if kind.is_dir() {
             copy_tree(&src, &dst)?;
         } else {
-            std::fs::copy(&src, &dst)?;
-            let mode = std::fs::metadata(&src)?.permissions().mode() & 0o111 | 0o644;
-            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode))?;
+            copy_file(&src, &dst)?;
         }
     }
     std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))
+}
+
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let mode = std::fs::metadata(from)?.permissions().mode() & 0o111 | 0o644;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(test)]
@@ -402,7 +423,7 @@ mod tests {
                 (
                     "new.txt".into(),
                     Artifact::File {
-                        path: "new.txt".into(),
+                        path: Some("new.txt".into()),
                     },
                 ),
                 (
@@ -414,7 +435,7 @@ mod tests {
                 (
                     "pubspec.lock.json".into(),
                     Artifact::Json {
-                        path: "pubspec.lock".into(),
+                        path: Some("pubspec.lock".into()),
                         format: DataFormat::Yaml,
                         fields: vec![pointer("/packages")],
                     },
@@ -452,6 +473,64 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&artifacts["pubspec.lock.json"]).unwrap(),
             serde_json::json!({ "packages": { "args": { "version": "2.5.0" } } })
+        );
+    }
+
+    #[tokio::test]
+    async fn prepares_single_file() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let hook = config_dir.path().join("hook.sh");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nset -e\nprintf ',\"v\":\"%s\"}' \"$FETCHRIX_VERSION\" >> \"$FETCHRIX_SOURCE\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        let file = src.path().join("download");
+        std::fs::write(&file, r#"{"platforms":{"linux":{"url":"u"}}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let prepare = Prepare {
+            steps: vec![Step::Hook {
+                inputs: Vec::new(),
+                run: vec!["./hook.sh".into()],
+                sub_dir: None,
+            }],
+            artifacts: BTreeMap::from([
+                ("raw".into(), Artifact::File { path: None }),
+                (
+                    "manifest.json".into(),
+                    Artifact::Json {
+                        path: None,
+                        format: DataFormat::Json,
+                        fields: vec![pointer("/platforms")],
+                    },
+                ),
+            ]),
+        };
+        let prepared = Preparer {
+            nixpkgs: &Nixpkgs::new(None, config_dir.path()),
+            config_dir: config_dir.path(),
+            version: "1.2.3",
+        }
+        .prepare(&prepare, &file)
+        .await
+        .expect("the hook succeeds");
+
+        let appended = r#"{"platforms":{"linux":{"url":"u"}},"v":"1.2.3"}"#;
+        assert!(prepared.path.is_file());
+        assert_eq!(std::fs::read_to_string(&prepared.path).unwrap(), appended);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"platforms":{"linux":{"url":"u"}}"#
+        );
+        let artifacts: BTreeMap<_, _> = prepared.artifacts.iter().cloned().collect();
+        assert_eq!(artifacts["raw"], appended.as_bytes());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&artifacts["manifest.json"]).unwrap(),
+            serde_json::json!({ "platforms": { "linux": { "url": "u" } } })
         );
     }
 

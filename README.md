@@ -112,6 +112,15 @@ converts a JSON or YAML file (`format`, `json` by default) to JSON for
 `lib.importJSON`. With `fields`, a list of JSON pointers, it keeps only those
 fields at their original positions, and a missing field fails the update.
 
+For a `url` source, a single file, `file` and `json` artifacts omit `path`,
+and steps are limited to hooks without `sub_dir`:
+
+```toml
+[packages.baz]
+fetch = { type = "url", url = "https://example.org/{version}/manifest.json" }
+prepare.artifacts."manifest.json" = { type = "json" }
+```
+
 ### Choosing nixpkgs
 
 `[nix].nixpkgs` provides `nix-prefetch-git` and the tools of `prepare` steps.

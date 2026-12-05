@@ -340,8 +340,12 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Artifact {
-    /// A file of the prepared source.
-    File { path: String },
+    /// A file of the prepared source, or the source itself when it is a
+    /// single file and `path` is absent.
+    File {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
     /// The changes made by `steps`, as a `-p1` patch, limited to `paths`
     /// when given.
     Patch {
@@ -349,9 +353,10 @@ pub enum Artifact {
         paths: Vec<String>,
     },
     /// A JSON or YAML file of the prepared source as JSON, limited to
-    /// `fields` when given.
+    /// `fields` when given; `path` is absent for a single-file source.
     Json {
-        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
         #[serde(default)]
         format: DataFormat,
         #[serde(default)]
@@ -592,7 +597,8 @@ impl Config {
                 return Err(ConfigError::InvalidFetch(package.clone()));
             }
             if let Some(prepare) = &spec.prepare {
-                validate_prepare(package, prepare)?;
+                let single_file = matches!(spec.fetch, FetchSpec::Url { .. });
+                validate_prepare(package, prepare, single_file)?;
             }
             for (derive, d) in &spec.derive {
                 let message = match (d.strategy, &d.attr, d.kind) {
@@ -653,12 +659,22 @@ impl Config {
     }
 }
 
-fn validate_prepare(package: &str, prepare: &Prepare) -> Result<(), ConfigError> {
+fn validate_prepare(
+    package: &str,
+    prepare: &Prepare,
+    single_file: bool,
+) -> Result<(), ConfigError> {
     let invalid = |message| ConfigError::InvalidPrepare {
         package: package.to_owned(),
         message,
     };
     for step in &prepare.steps {
+        if single_file && (!matches!(step, Step::Hook { .. }) || step.sub_dir().is_some()) {
+            return Err(invalid(
+                "a `url` source is a single file; it takes only `hook` steps, without `sub_dir`"
+                    .into(),
+            ));
+        }
         if !step.sub_dir().is_none_or(is_relative_dir) {
             return Err(invalid(
                 "step `sub_dir` must be a relative path without `.`, `..`, or empty segments"
@@ -687,7 +703,19 @@ fn validate_prepare(package: &str, prepare: &Prepare) -> Result<(), ConfigError>
             )));
         }
         let paths = match artifact {
-            Artifact::File { path } | Artifact::Json { path, .. } => std::slice::from_ref(path),
+            Artifact::Patch { .. } if single_file => {
+                return Err(invalid(format!(
+                    "artifact `{name}`: `patch` needs a directory source, not a single-file `url` source"
+                )));
+            }
+            Artifact::File { path } | Artifact::Json { path, .. }
+                if path.is_some() == single_file =>
+            {
+                return Err(invalid(format!(
+                    "artifact `{name}`: set `path` for a directory source and omit it for a single-file `url` source"
+                )));
+            }
+            Artifact::File { path } | Artifact::Json { path, .. } => path.as_slice(),
             Artifact::Patch { paths } => paths.as_slice(),
         };
         if !paths.iter().all(|p| is_relative_dir(p)) {
@@ -986,7 +1014,7 @@ mod tests {
             r#"
             [packages.foo]
             version = { source = "manual", version = "1" }
-            fetch = { type = "url", url = "https://example.org" }
+            fetch = { type = "tarball", url = "https://example.org" }
             [packages.foo.prepare]
             steps = [
               { type = "npm-lock", sub_dir = "web", args = ["--legacy-peer-deps"] },
@@ -1045,18 +1073,57 @@ mod tests {
             r#"artifacts."a/b" = { type = "file", path = "a" }"#,
             r#"artifacts.p = { type = "patch", paths = ["/etc"] }"#,
             r#"artifacts."a.json" = { type = "json", path = "../a.json" }"#,
+            r#"artifacts.a = { type = "file" }"#,
         ] {
             let err = parse(&format!(
                 r#"
                 [packages.foo]
                 version = {{ source = "manual", version = "1" }}
-                fetch = {{ type = "url", url = "https://example.org" }}
+                fetch = {{ type = "tarball", url = "https://example.org" }}
                 [packages.foo.prepare]
                 {prepare}
                 "#
             ))
             .unwrap_err();
             assert!(matches!(err, ConfigError::InvalidPrepare { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn single_file_prepare() {
+        let config = |prepare: &str| {
+            parse(&format!(
+                r#"
+                [packages.foo]
+                version = {{ source = "manual", version = "1" }}
+                fetch = {{ type = "url", url = "https://example.org/manifest.json" }}
+                [packages.foo.prepare]
+                {prepare}
+                "#
+            ))
+        };
+        let parsed = config(
+            r#"
+            steps = [{ type = "hook", run = ["./fix.sh"] }]
+            artifacts."manifest.json" = { type = "json", fields = ["/platforms"] }
+            artifacts.raw = { type = "file" }
+            "#,
+        )
+        .unwrap();
+        let artifacts = &parsed.packages["foo"].prepare.as_ref().unwrap().artifacts;
+        assert!(matches!(artifacts["raw"], Artifact::File { path: None }));
+        for prepare in [
+            r#"steps = [{ type = "npm-lock" }]"#,
+            r#"steps = [{ type = "hook", run = ["./fix.sh"], sub_dir = "a" }]"#,
+            r#"artifacts.p = { type = "patch" }"#,
+            r#"artifacts.a = { type = "file", path = "a" }"#,
+            r#"artifacts."a.json" = { type = "json", path = "a.json" }"#,
+        ] {
+            let err = config(prepare).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidPrepare { .. }),
+                "{prepare}: {err:?}"
+            );
         }
     }
 
