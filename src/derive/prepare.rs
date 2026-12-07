@@ -387,16 +387,21 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// Symlinks `/bin/sh` into `config_dir` so relative hook resolution is
+    /// exercised without opening a newly created executable for writing, which
+    /// can race with concurrent child forks in parallel tests (`ETXTBSY`).
+    fn sh_hook(config_dir: &Path, script: &str) -> Step {
+        std::os::unix::fs::symlink("/bin/sh", config_dir.join("sh")).unwrap();
+        Step::Hook {
+            inputs: Vec::new(),
+            run: vec!["./sh".into(), "-c".into(), script.into()],
+            sub_dir: None,
+        }
+    }
+
     #[tokio::test]
     async fn runs_hook_and_exports_artifacts() {
         let config_dir = tempfile::tempdir().unwrap();
-        let hook = config_dir.path().join("hook.sh");
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\nset -e\necho \"$FETCHRIX_VERSION\" > new.txt\necho changed > a.txt\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let src = tempfile::tempdir().unwrap();
         std::fs::write(src.path().join("a.txt"), "original\n").unwrap();
@@ -414,11 +419,10 @@ mod tests {
         .unwrap();
 
         let prepare = Prepare {
-            steps: vec![Step::Hook {
-                inputs: Vec::new(),
-                run: vec!["./hook.sh".into()],
-                sub_dir: None,
-            }],
+            steps: vec![sh_hook(
+                config_dir.path(),
+                "set -e\necho \"$FETCHRIX_VERSION\" > new.txt\necho changed > a.txt\n",
+            )],
             artifacts: BTreeMap::from([
                 (
                     "new.txt".into(),
@@ -479,13 +483,6 @@ mod tests {
     #[tokio::test]
     async fn prepares_single_file() {
         let config_dir = tempfile::tempdir().unwrap();
-        let hook = config_dir.path().join("hook.sh");
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\nset -e\nprintf ',\"v\":\"%s\"}' \"$FETCHRIX_VERSION\" >> \"$FETCHRIX_SOURCE\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let src = tempfile::tempdir().unwrap();
         let file = src.path().join("download");
@@ -493,11 +490,10 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
 
         let prepare = Prepare {
-            steps: vec![Step::Hook {
-                inputs: Vec::new(),
-                run: vec!["./hook.sh".into()],
-                sub_dir: None,
-            }],
+            steps: vec![sh_hook(
+                config_dir.path(),
+                "set -e\nprintf ',\"v\":\"%s\"}' \"$FETCHRIX_VERSION\" >> \"$FETCHRIX_SOURCE\"\n",
+            )],
             artifacts: BTreeMap::from([
                 ("raw".into(), Artifact::File { path: None }),
                 (
