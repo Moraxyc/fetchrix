@@ -16,7 +16,7 @@ lzma-rust2 = { version = "0.26", default-features = false, features = [
 ] }
 clap = { version = "4", features = ["derive", "env"] }
 miette = { version = "7", features = ["fancy"] }
-nix-compat = { git = "https://git.snix.dev/snix/snix.git", rev = "7d149029d3eba36f33209f881469f9c9c3af2845", default-features = false }
+nix-compat = { git = "https://git.snix.dev/snix/snix.git", rev = "3d654fce02a83feb1a7f09451cd4bc2574203c74", default-features = false }
 ruzstd = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
