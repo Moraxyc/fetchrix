@@ -21,7 +21,7 @@ impl Deriver<'_> {
         let root = String::from_utf8_lossy(&root.stdout);
         let pkgs = format!("import (/. + {}) {{ }}", nix_string(&root));
         let tools = format!(
-            "let p = {pkgs}; in p.buildEnv {{ name = \"gradle-recorder\"; paths = [ p.mitm-cache p.openssl p.python3 p.coreutils p.bash ] ++ p.lib.optional p.stdenv.isLinux p.bubblewrap; }}"
+            "let p = {pkgs}; in p.buildEnv {{ name = \"gradle-recorder\"; paths = [ p.mitm-cache p.openssl p.python3 p.coreutils p.bash ] ++ p.lib.optional p.stdenv.hostPlatform.isLinux p.bubblewrap; }}"
         );
         let tools = run(Command::new("nix").args([
             "build",
